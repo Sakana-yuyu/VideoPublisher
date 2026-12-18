@@ -1,0 +1,33 @@
+{
+  "productName": "VideoPublisher",
+  "version": "0.3.1",
+  "identifier": "local.videopublisher.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "映发  ·  VideoPublisher",
+        "width": 1180,
+        "height": 830,
+        "minWidth": 840,
+        "minHeight": 580,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "resources": ["worker/", "../PostFlow-LICENSE"],
+    "windows": { "nsis": { "languages": ["SimpChinese"] } }
+  }
+}
