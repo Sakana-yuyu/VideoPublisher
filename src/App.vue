@@ -28,6 +28,7 @@ import {
   MessageSquareText,
 } from "lucide-vue-next";
 import CommentAssistant from "./CommentAssistant.vue";
+import PlatformIcon from "./PlatformIcon.vue";
 
 const names: Record<string, string> = {
   dy: "抖音",
@@ -39,14 +40,23 @@ const names: Record<string, string> = {
   tk: "TikTok",
   yt: "YouTube",
 };
-const marks: Record<string, string> = {
-  wx: "微",
-  ks: "快",
-  bjh: "百",
-  tk: "♪",
-  yt: "▶",
-};
 const keys = Object.keys(names);
+const historyPlatform = ref("");
+const historyGroups = computed(() =>
+  keys
+    .map((key) => ({
+      key,
+      tasks: state.value.tasks
+        .filter((t) => t.platform === key)
+        .sort((a, b) => b.created - a.created || b.id - a.id),
+    }))
+    .filter((group) => group.tasks.length),
+);
+const shownGroups = computed(() =>
+  historyGroups.value.filter(
+    (g) => !historyPlatform.value || historyPlatform.value === g.key,
+  ),
+);
 const pages = [
   "新建发布",
   "发布记录",
@@ -68,6 +78,10 @@ const time = ref(""),
 const empty = () => ({
   video: "",
   cover: "",
+  wideCover: "",
+  ratioCover: "",
+  declaration: "",
+  showBrowser: false,
   second: 0,
   title: "",
   desc: "",
@@ -85,6 +99,7 @@ type Form = ReturnType<typeof empty>;
 type Entry = { name: string; data: Form; id: string };
 type Task = {
   id: number;
+  created: number;
   platform: string;
   title: string;
   label: string;
@@ -151,7 +166,7 @@ watch(page, async () => {
 const limit = computed(() =>
   form.value.platforms.includes("xhs")
     ? 20
-    : form.value.platforms.includes("bjh")
+    : form.value.platforms.some((k) => k === "bjh" || k === "dy")
       ? 30
       : 80,
 );
@@ -235,6 +250,9 @@ async function loadVideo(path: string, replace = true) {
         form.value.audience = "";
         form.value.visibility = "";
         form.value.wxShort = "";
+        form.value.declaration = "";
+        form.value.ratioCover = "";
+        form.value.wideCover = "";
       }
       form.value.second = 0;
     }
@@ -248,7 +266,7 @@ async function loadVideo(path: string, replace = true) {
     if (req === videoRequest) busy.value = "";
   }
 }
-async function choose(image = false) {
+async function choose(image = false, wide = false, ratio = false) {
   if (busy.value) return;
   try {
     const path = await open({
@@ -263,20 +281,31 @@ async function choose(image = false) {
       ],
     });
     if (path) {
-      if (image) form.value.cover = path;
+      if (ratio) form.value.ratioCover = path;
+      else if (wide) form.value.wideCover = path;
+      else if (image) form.value.cover = path;
       else await loadVideo(path);
     }
   } catch (e) {
     show(e);
   }
 }
-watch(form, () => localStorage.setItem("editor", JSON.stringify(form.value)), {
-  deep: true,
-});
+let externalDraft = false;
+watch(
+  form,
+  () =>
+    !externalDraft &&
+    localStorage.setItem("editor", JSON.stringify(form.value)),
+  {
+    deep: true,
+  },
+);
 watch(
   () => [
     form.value.video,
     form.value.cover,
+    form.value.wideCover,
+    form.value.ratioCover,
     form.value.second,
     form.value.mode,
     form.value.platforms.join(),
@@ -316,6 +345,9 @@ function save(template = false) {
   if (template) {
     data.video = "";
     data.cover = "";
+    data.wideCover = "";
+    data.ratioCover = "";
+    data.declaration = "";
     data.second = 0;
     data.title = "";
     data.wxShort = "";
@@ -364,7 +396,14 @@ async function restore(e: Entry) {
     ...JSON.parse(JSON.stringify(e.data)),
     ...(draft
       ? {}
-      : { video: f.video, cover: f.cover, title: f.title, second: f.second }),
+      : {
+          video: f.video,
+          cover: f.cover,
+          wideCover: f.wideCover,
+          ratioCover: f.ratioCover,
+          title: f.title,
+          second: f.second,
+        }),
   };
   page.value = 0;
   time.value = "";
@@ -386,6 +425,14 @@ async function submit(rehearsal: boolean) {
     advanced.value = true;
     document.querySelector(".extra")?.scrollIntoView({ block: "nearest" });
     return show("请填写至少一个话题，并选择 B 站稿件类型");
+  }
+  if (
+    f.platforms.includes("bili") &&
+    f.copyright === "自制" &&
+    !f.declaration
+  ) {
+    advanced.value = true;
+    return show("请选择 B 站创作声明");
   }
   if (previewKeys.value.length !== f.platforms.length)
     return show("请检查封面预览");
@@ -413,10 +460,11 @@ async function submit(rehearsal: boolean) {
       rehearsal,
       digest: media.value.digest,
       covers: Object.fromEntries(
-        previewKeys.value.map((k) => [k, images.value[k].hash]),
+        Object.keys(images.value).map((k) => [k, images.value[k].hash]),
       ),
     });
     await refresh();
+    historyPlatform.value = "";
     page.value = 1;
     show(rehearsal ? "已开始检查，不会提交" : "任务已加入后台队列");
   } catch (e) {
@@ -441,6 +489,31 @@ onMounted(async () => {
     if (v.length) await loadVideo(v[0]);
     if (c.length) form.value.cover = c[0];
   });
+  try {
+    const draft = await invoke<Partial<Form> | null>("startup_draft");
+    if (draft) {
+      const next = empty();
+      for (const [key, value] of Object.entries(draft)) {
+        if (!Object.hasOwn(next, key)) continue;
+        if (
+          key === "platforms"
+            ? !Array.isArray(value) ||
+              !value.length ||
+              value.some((k) => !keys.includes(k))
+            : typeof value !== typeof next[key as keyof Form]
+        )
+          throw new Error("草稿字段不正确");
+        Object.assign(next, { [key]: value });
+      }
+      externalDraft = true;
+      form.value = next;
+      advanced.value = true;
+      show("已打开外部草稿，修改后请手动保存草稿");
+    }
+  } catch (e) {
+    show(e);
+    return;
+  }
   if (form.value.video) await loadVideo(form.value.video, false);
 });
 onUnmounted(() => {
@@ -565,23 +638,7 @@ onUnmounted(() => {
                 :key="k"
                 :class="{ chosen: form.platforms.includes(k) }"
               >
-                <div :class="['logo', k]">
-                  <span v-if="k === 'xhs'">小红书</span
-                  ><span v-else-if="k === 'dy'">♪</span
-                  ><svg
-                    v-else-if="k === 'bili'"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                  >
-                    <path d="M7 3l3 3m7-3-3 3" />
-                    <rect x="2" y="6" width="20" height="15" rx="4" />
-                    <path d="M8 12v3m8-3v3" />
-                  </svg>
-                  <span v-else>{{ marks[k] }}</span>
-                </div>
+                <PlatformIcon :k="k" />
                 <div class="channel-text">
                   <b>{{ names[k] }}</b><button
                     class="status"
@@ -616,8 +673,16 @@ onUnmounted(() => {
             <button class="coverbox" @click="choose(true)">
               <template v-if="previewKeys.length"
                 ><img :src="images[previewKeys[0]].url" /><span
-                  >{{ form.cover ? fileName(form.cover) : "视频截帧"
-                  }}<small>点击更换图片</small></span
+                  >{{
+                    previewKeys[0] === "xhs" && form.ratioCover
+                      ? "4:3 横图 · " + fileName(form.ratioCover)
+                      : ["bili", "bjh", "yt"].includes(previewKeys[0]) &&
+                          form.wideCover
+                        ? "横版图 · " + fileName(form.wideCover)
+                        : form.cover
+                          ? fileName(form.cover)
+                          : "视频截帧"
+                  }}<small>点击更换图片 · 独立横图在投稿设置更换</small></span
                 ></template
               >
               <template v-else
@@ -657,6 +722,12 @@ onUnmounted(() => {
             </div>
           </section>
           <section class="card extra">
+            <label class="inline" style="margin: 0 0 14px"
+              ><input
+                type="checkbox"
+                v-model="form.showBrowser"
+              />显示投稿窗口</label
+            >
             <button class="wide" @click="advanced = !advanced">
               <SlidersHorizontal />投稿设置 <span class="grow"></span
               ><small>{{ time ? "定时发布" : "立即发布" }}</small
@@ -669,6 +740,54 @@ onUnmounted(() => {
                   v-model="time"
               /></label>
               <small v-if="time">到点开始上传，请保持开机及程序运行。</small>
+              <template
+                v-if="
+                  form.platforms.some((k) => ['dy', 'bili', 'xhs'].includes(k))
+                "
+              >
+                <label>4:3 横图 · 抖音横封面 / 小红书横屏 / B 站首页</label>
+                <div class="inline">
+                  <button class="link" @click="choose(true, false, true)">
+                    <ImagePlus />{{
+                      form.ratioCover ? "更换 4:3 图" : "选择 4:3 图"
+                    }}
+                  </button>
+                  <button
+                    class="link"
+                    v-if="form.ratioCover"
+                    @click="form.ratioCover = ''"
+                  >
+                    移除
+                  </button>
+                </div>
+                <small style="overflow-wrap: anywhere">{{
+                  fileName(form.ratioCover) || "可选，适用于横屏视频"
+                }}</small>
+              </template>
+              <template
+                v-if="
+                  form.platforms.some((k) => ['bili', 'bjh', 'yt'].includes(k))
+                "
+              >
+                <label>横版封面 · B 站 / 百家号 / YouTube</label>
+                <div class="inline">
+                  <button class="link" @click="choose(true, true)">
+                    <ImagePlus />{{
+                      form.wideCover ? "更换横版图" : "单独选择横版图"
+                    }}
+                  </button>
+                  <button
+                    class="link"
+                    v-if="form.wideCover"
+                    @click="form.wideCover = ''"
+                  >
+                    恢复统一封面
+                  </button>
+                </div>
+                <small style="overflow-wrap: anywhere">{{
+                  fileName(form.wideCover) || "留空时使用统一封面"
+                }}</small>
+              </template>
               <label v-if="form.platforms.includes('wx')"
                 >视频号短标题
                 <input
@@ -702,6 +821,23 @@ onUnmounted(() => {
                     <option>转载</option>
                   </select></label
                 >
+                <label v-if="form.copyright === '自制'"
+                  >B 站创作声明<select v-model="form.declaration">
+                    <option value="">请按实际情况选择</option>
+                    <option
+                      v-for="d in [
+                        '内容无需标注',
+                        '含AI生成内容',
+                        '含虚构演绎内容',
+                        '内容含营销信息',
+                        '个人观点，仅供参考',
+                      ]"
+                      :key="d"
+                    >
+                      {{ d }}
+                    </option>
+                  </select></label
+                >
                 <label v-if="form.copyright === '转载'"
                   >转载来源<input v-model="form.origin"
                 /></label>
@@ -726,10 +862,10 @@ onUnmounted(() => {
           {{
             [
               "",
-              "已提交表示平台已收到稿件，审核及公开状态请在创作者中心确认。",
+              "按平台查看投稿进度。已提交表示平台已收到稿件，审核结果以创作者中心为准。",
               "草稿只保存在本机。载入时请确保原视频和封面仍在原位置。",
               "模板保存简介、话题、平台、封面比例策略与稿件设置。",
-              "首次登录会打开独立浏览器窗口，请按官方页面提示完成登录。检测与发布在后台运行。",
+              "登录信息和上次连接状态保存在本机，重启无需重复检测。若平台要求验证，请重新登录。",
             ][page]
           }}
         </p>
@@ -769,43 +905,74 @@ onUnmounted(() => {
           </div>
         </template>
         <template v-else-if="page === 1">
-          <div v-for="t in state.tasks" :key="t.id" class="row card">
-            <strong>{{ names[t.platform] }}</strong>
-            <div class="grow">
-              <b>{{ t.rehearsal ? "[仅检查] " : "" }}{{ t.title }}</b
-              ><small
-                >{{ new Date(t.due * 1000).toLocaleString() }} ·
-                {{ t.note }}</small
+          <div
+            class="history-filter"
+            role="group"
+            aria-label="按平台筛选"
+            v-if="historyGroups.length"
+          >
+            <button
+              :aria-pressed="!historyPlatform"
+              @click="historyPlatform = ''"
+            >
+              全部平台 <span>{{ state.tasks.length }}</span>
+            </button>
+            <button
+              v-for="group in historyGroups"
+              :key="group.key"
+              :aria-pressed="historyPlatform === group.key"
+              @click="historyPlatform = group.key"
+            >
+              {{ names[group.key] }} <span>{{ group.tasks.length }}</span>
+            </button>
+          </div>
+          <section
+            class="history-group card"
+            v-for="group in shownGroups"
+            :key="group.key"
+          >
+            <h2>
+              <PlatformIcon :k="group.key" />{{ names[group.key]
+              }}<small>{{ group.tasks.length }} 条记录</small>
+            </h2>
+            <div v-for="t in group.tasks" :key="t.id" class="row">
+              <div class="grow">
+                <b>{{ t.rehearsal ? "[仅检查] " : "" }}{{ t.title }}</b
+                ><small
+                  >{{ new Date(t.due * 1000).toLocaleString() }} ·
+                  {{ t.note }}</small
+                >
+              </div>
+              <span
+                class="history-status"
+                :class="{
+                  bad: ['unknown', 'failed'].includes(t.status),
+                  ok: ['submitted', 'checked'].includes(t.status),
+                }"
+                >{{ t.label }}</span
+              >
+              <button
+                v-if="t.status === 'waiting'"
+                class="border"
+                @click="act('cancel', { id: t.id })"
+              >
+                取消
+              </button>
+              <button
+                v-if="t.status === 'failed'"
+                class="border"
+                @click="act('retry', { id: t.id })"
+              >
+                {{ t.rehearsal ? "再检查" : "重试发布" }}
+              </button>
+              <template v-if="t.status === 'unknown'"
+                ><button class="border" @click="resolve(t, true)">已提交</button
+                ><button class="border" @click="resolve(t, false)">
+                  未提交
+                </button></template
               >
             </div>
-            <span
-              :class="{
-                bad: ['unknown', 'failed'].includes(t.status),
-                ok: ['submitted', 'checked'].includes(t.status),
-              }"
-              >{{ t.label }}</span
-            >
-            <button
-              v-if="t.status === 'waiting'"
-              class="border"
-              @click="act('cancel', { id: t.id })"
-            >
-              取消
-            </button>
-            <button
-              v-if="t.status === 'failed'"
-              class="border"
-              @click="act('retry', { id: t.id })"
-            >
-              {{ t.rehearsal ? "再检查" : "重试发布" }}
-            </button>
-            <template v-if="t.status === 'unknown'"
-              ><button class="border" @click="resolve(t, true)">已提交</button
-              ><button class="border" @click="resolve(t, false)">
-                未提交
-              </button></template
-            >
-          </div>
+          </section>
         </template>
         <template v-else>
           <div class="row card" v-for="e in entries" :key="e.id">
@@ -871,6 +1038,9 @@ onUnmounted(() => {
       <template v-if="dialog === 'preview'"
         ><h2>各平台封面预览</h2>
         <div class="previews">
+          <div v-if="images.ratio">
+            <img :src="images.ratio.url" alt="4:3 横版封面" />4:3 横版封面
+          </div>
           <div v-for="k in previewKeys" :key="k">
             <img :src="images[k].url" :alt="names[k] + '封面'" />{{ names[k] }}
           </div>
@@ -914,7 +1084,11 @@ onUnmounted(() => {
         </p>
         <p>
           5.
-          在评论助手选择自己的视频，填写关键词和回复，保存后逐条开启。只回复开启后新增的一级评论。暂停后再开启会重新计时，发送结果不明时请手动核实。
+          在「统一评论」设置后台静默同步间隔。同步只归档，映发投稿会自动勾选并填入背景，需确认开启才会回复新增一级评论。可选本机 Ollama 或云端模型，云端会收到背景和评论，可能产生费用。暂停后再开启会重新计时。
+        </p>
+        <p style="user-select: text">
+          映发 · AGPL-3.0-only · 不提供担保。源码与许可全文可在
+          https://github.com/Sakana-yuyu/VideoPublisher 获取。
         </p>
       </template>
     </section>

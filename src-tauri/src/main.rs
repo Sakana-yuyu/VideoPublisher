@@ -65,6 +65,28 @@ async fn rpc(state: tauri::State<'_, Bridge>, payload: Value) -> Result<Value, S
     .map_err(|_| "后台调用异常")?
 }
 
+// 只载入用户在本机启动参数里指定的草稿，提交仍通过界面的发布按钮。
+#[tauri::command]
+fn startup_draft() -> Result<Option<Value>, String> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--draft")) {
+        return Ok(None);
+    }
+    let path = std::path::PathBuf::from(args.next().ok_or("缺少本地草稿路径")?);
+    if !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        || !path.is_absolute()
+        || !path.to_string_lossy().ends_with(".vp.json")
+        || !path.is_file()
+        || path.metadata().map_or(true, |m| m.len() > 131072)
+    {
+        return Err("请指定本地 .vp.json 草稿文件".into());
+    }
+    let bytes = std::fs::read(path).map_err(|_| "无法读取草稿")?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| "草稿格式错误".into())
+}
+
 fn show(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -77,7 +99,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![rpc])
+        .invoke_handler(tauri::generate_handler![rpc, startup_draft])
         .setup(|app| {
             app.manage(Arc::new(Mutex::new(Worker::start(app)?)));
             let open = MenuItem::with_id(app, "open", "打开映发", true, None::<&str>)?;

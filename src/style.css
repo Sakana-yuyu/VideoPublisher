@@ -595,6 +595,12 @@ textarea {
   flex: 1;
   accent-color: var(--purple);
 }
+.extra .inline input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
 .options {
   margin-top: 12px;
   background: #f3f4f9;
@@ -652,6 +658,68 @@ footer .inline svg {
 }
 .row strong {
   min-width: 60px;
+}
+.history-filter {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.history-filter button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #50576e;
+  background: white;
+  border: 1px solid var(--line);
+  padding: 8px 14px;
+  border-radius: 10px;
+}
+.history-filter button[aria-pressed="true"] {
+  background: #eeeaff;
+  border-color: #cdc3ff;
+  color: var(--purple);
+  font-weight: 600;
+}
+.history-filter span,
+.history-group h2 small {
+  font-size: 12px;
+  font-weight: 500;
+}
+.history-group {
+  margin-bottom: 16px;
+  padding: 0 22px;
+}
+.history-group h2 {
+  padding: 16px 0;
+  margin: 0;
+  justify-content: flex-start;
+  gap: 10px;
+  font-size: 16px;
+}
+.history-group h2 small {
+  margin-left: auto;
+}
+.history-group .row {
+  padding: 16px 0;
+  margin: 0;
+  border-top: 1px solid var(--line);
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.history-group .grow {
+  flex: 1 1 250px;
+}
+.history-status {
+  padding: 4px 10px;
+  background: #f4f5f9;
+  border-radius: 8px;
+}
+.history-status.ok {
+  background: #e6f8ef;
+}
+.history-status.bad {
+  background: #fff0f1;
 }
 .bad {
   color: #c83950;

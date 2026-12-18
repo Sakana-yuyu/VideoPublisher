@@ -3,6 +3,7 @@ colorama==0.4.6
 greenlet==3.5.6
 imageio-ffmpeg==0.8.2
 iniconfig==2.3.1
+mcp==1.30.0
 packaging==26.4
 pefile==2024.8.26
 pillow==13.0.0

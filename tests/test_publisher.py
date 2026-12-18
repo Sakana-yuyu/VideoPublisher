@@ -149,6 +149,40 @@ def test_per_site(service, data, monkeypatch):
     assert tasks(service)[1]["status"] == "submitted"
 
 
+def test_multiple_ratios(service, data, tmp_path):
+    ratio = tmp_path / "横图.jpg"
+    wide = tmp_path / "宽屏.jpg"
+    Image.new("RGB", (400, 300), "green").save(ratio)
+    Image.new("RGB", (480, 270), "purple").save(wide)
+    f = data["form"]
+    f.update(ratioCover=str(ratio), wideCover=str(wide), showBrowser=True)
+    with pytest.raises(Problem, match="封面与预览不符"):
+        service.action(data)
+    hashes = {k: v["hash"] for k, v in main.covers(f).items()}
+    assert hashes["xhs"] == hashes["ratio"] != hashes["dy"]
+    assert hashes["bili"] != hashes["ratio"]
+    service.action(dict(data, covers=hashes))
+    assert len(tasks(service)) == 3
+    snapshot = service.db.execute(
+        "SELECT json_extract(form,'$.ratioSnapshot') FROM tasks WHERE platform='dy'"
+    ).fetchone()[0]
+    assert fingerprint(snapshot) == hashes["ratio"]
+    Path(snapshot).write_bytes(b"wrong")
+    service.execute(service.rows("SELECT * FROM tasks WHERE platform='dy'")[0])
+    assert "横版封面" in tasks(service)[-1]["note"]
+
+
+def test_creator_fields(chrome):
+    page = chrome.new_page()
+    page.set_content(
+        '<input placeholder="填写标题"><span class="video-plugin-title-action"> 重新上传 </span><input placeholder="创作声明">'
+    )
+    assert platforms.upload_finished(page.main_frame, "xhs")
+    with pytest.raises(Problem, match="创作声明"):
+        platforms.bilibili_options(page.main_frame, {"copyright": "自制"})
+    page.close()
+
+
 def test_timing(service, data):
     service.action(dict(data, due=time.time() + 3600))
     service.tick()
@@ -236,6 +270,34 @@ def test_truncated_title_stops_upload(chrome, data):
             limit=5,
         )
     assert not page.evaluate("window.submits")
+    page.close()
+
+
+def test_bili_new_receipt(chrome):
+    page = offline(chrome, "bili")
+    assert not platforms.receipt(page, "bili")
+    page.set_content("<h2>稿件投递成功</h2>")
+    assert platforms.receipt(page, "bili")
+    page.close()
+
+
+def test_xhs_closed_buttons(chrome):
+    page = chrome.new_page()
+    page.set_content("""<xhs-publish-btn style="display:block;height:90px;width:680px"
+    is-publish="true" is-save-draft="true" submit-text="发布" submit-disabled="false"
+    submit-loading="false"></xhs-publish-btn>
+    <script>
+    const root = document.querySelector("xhs-publish-btn").attachShadow({mode:"closed"});
+    root.innerHTML = '<div style="display:flex;justify-content:center;gap:24px;padding:25px"><button style="width:120px" onclick="window.save=true">暂存离开</button><button style="width:120px;height:40px;background:#ff2542;color:white;border:0;border-radius:20px" onclick="window.sent=true">发布</button></div>'
+    </script>""")
+    btn = platforms.submit_button(page.main_frame, "xhs")
+    initial = platforms.xhs_position(btn)
+    btn.click(trial=True, **initial)
+    btn.click(**platforms.xhs_position(btn))
+    assert page.evaluate("window.sent && !window.save")
+    btn.evaluate('el=>el.setAttribute("submit-disabled","true")')
+    with pytest.raises(Problem, match="暂时无法发布"):
+        platforms.xhs_position(btn)
     page.close()
 
 

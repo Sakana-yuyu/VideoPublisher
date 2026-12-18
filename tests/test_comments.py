@@ -7,16 +7,38 @@ from types import SimpleNamespace
 import pytest
 from test_publisher import Problem, main
 
+import comment_ai  # isort: skip
 import comments  # isort: skip
 from comment_pages import WRITE, Comment, VideoPage, parse_comment  # isort: skip
 
 pytest_plugins = ["test_publisher"]
 
 IDS = {"dy": "1234567890123456789", "xhs": "ab" * 12, "bili": "BV12345678ab"}
-RULES = [
-    {"keywords": "教程，ABC", "reply": "请看置顶"},
-    {"keywords": "步骤", "reply": "视频开头"},
-]
+RULES = {
+    "provider": 1,
+    "context": "教程在置顶评论中",
+    "instruction": "回答简短",
+}
+
+
+@pytest.fixture(autouse=True)
+def cloud_model(monkeypatch, service):
+    call(
+        service,
+        "provider_save",
+        name="测试",
+        protocol="chat",
+        base="https://example.org/v1",
+        model="demo",
+        secret="dummy",
+    )
+
+    def generate(config, text, server, secret):
+        assert server["id"] == 1 and secret == "dummy"
+        assert config == RULES
+        return None if text in ("无", "未命中") else "请看置顶"
+
+    monkeypatch.setattr(comment_ai, "generate", generate)
 
 
 def call(s, op, **args):
@@ -29,6 +51,195 @@ def setup(s, key="dy"):
     call(s, "enable", id=ident, confirmed=True, video=IDS[key], rules=RULES)
     s.db.execute("UPDATE monitors SET since=? WHERE id=?", (time.time() - 30, ident))
     return s.rows("SELECT * FROM monitors WHERE id=?", (ident,))[0]
+
+
+def test_video_library_and_atomic_selection(service):
+    a, b = IDS["dy"], "2234567890123456789"
+    with pytest.raises(Problem):
+        call(service, "import", platform="dy", links=a + "\ninvalid")
+    assert not call(service, "status")
+    assert call(service, "import", platform="dy", links=f"{a}\n{b}\n{a}")["added"] == 2
+    rows = call(service, "status")
+    for r in rows:
+        call(
+            service,
+            "save",
+            platform="dy",
+            id=r["id"],
+            url=r["video"],
+            rules=dict(RULES, context="背景" + r["video"]),
+        )
+    assert service.comments.store.add("dy", [(a, "标题", "新简介")])["added"] == 0
+    db = main.Service(service.root)
+    try:
+        current = call(db, "status")
+        assert all(i["rules"]["context"] == "背景" + i["video"] for i in current)
+        options = {"platform": "dy", "provider": 1, "version": 1, "confirmed": True}
+        for invalid in ([current[0], rows[1]], [current[0]] * 2):
+            with pytest.raises(Problem):
+                call(db, "batch_enable", selected=invalid, **options)
+            assert not any(i["enabled"] for i in call(db, "status"))
+        assert call(db, "batch_enable", selected=current, **options) == 2
+        with pytest.raises(Problem):
+            call(db, "batch_enable", selected=current, **options)
+        active = call(db, "status")
+        assert all(
+            i["enabled"] and i["rules"]["context"] == "背景" + i["video"]
+            for i in active
+        )
+        assert call(db, "batch_pause", platform="dy", selected=active) == 2
+        assert not any(i["enabled"] for i in call(db, "status"))
+    finally:
+        db.db.close()
+
+
+def test_cloud_secrets_and_version(service):
+    p = call(service, "providers")["providers"][0]
+    assert "secret" not in p
+    assert b"dummy" not in service.rows("SELECT secret FROM cloud_models")[0]["secret"]
+    with pytest.raises(Problem, match="密钥"):
+        call(service, "provider_save", **dict(p, base="https://other.example.org/v1"))
+    call(service, "provider_save", **dict(p, model="demo2"))
+    with pytest.raises(Problem, match="刷新"):
+        call(service, "provider_save", **p)
+    assert call(service, "providers")["providers"][0]["version"] == 2
+
+
+def test_inbox_dedup_and_encryption(service):
+    row = setup(service)
+    now = time.time()
+    items = [
+        Comment("a", now - 2, "真实问题", "other", "访客", False),
+        Comment("b", now - 35, "历史问题", "other", "访客", False),
+        Comment("c", now - 3, "作者评论", "me", "作者", False),
+        Comment("d", now - 4, "已有回复", "other", "访客", True),
+    ]
+    submitted = []
+    view = SimpleNamespace(
+        read=lambda: items,
+        account="me",
+        prepare=lambda item, reply: lambda: submitted.append(item.cid) is None,
+    )
+    for _ in range(2):
+        service.comments.process(row, view)
+    assert submitted == ["a"]
+    stored = service.rows("SELECT body,reply FROM comment_inbox WHERE cid='a'")[0]
+    assert (
+        items[0].text.encode() not in stored["body"]
+        and "请看置顶".encode() not in stored["reply"]
+    )
+    history = call(service, "history", platform="dy", video=row["video"])["rows"]
+    assert len(history) == 4
+    assert {h["cid"]: h["status"] for h in history} == {
+        "a": "sent",
+        "b": "history",
+        "c": "self",
+        "d": "handled",
+    }
+    assert history[0]["body"] == items[0].text and history[0]["reply"] == "请看置顶"
+
+
+def test_collect_without_model_and_history_pages(service, monkeypatch):
+    call(service, "provider_delete", id=1, version=1)
+    call(service, "import", platform="dy", links=IDS["dy"])
+    row = call(service, "status")[0]
+    now = time.time()
+    items = [
+        Comment(str(i), now - i - 1, "评论" + str(i), "u", "观众", False)
+        for i in range(31)
+    ]
+
+    @contextmanager
+    def browser(*args, **kwargs):
+        yield None
+
+    view = SimpleNamespace(account="me", read=lambda: items)
+    monkeypatch.setattr(main.platforms, "browser", browser)
+    monkeypatch.setattr(comments.comment_pages, "VideoPage", lambda *args: view)
+    for _ in range(2):
+        call(service, "collect", id=row["id"], video=row["video"])
+        for _ in range(200):
+            status = call(service, "status")[0]
+            if not status["testing"]:
+                break
+            time.sleep(0.01)
+        assert (
+            not status["testing"] and not status["enabled"] and not status["receipts"]
+        )
+        assert status["total"] == 31 and "未调用模型" in status["note"]
+    first, second = [
+        call(service, "history", platform="dy", video=row["video"], page=i)
+        for i in (0, 1)
+    ]
+    assert first["more"] and not second["more"]
+    assert [r["body"] for r in first["rows"] + second["rows"]] == [
+        c.text for c in items
+    ]
+    assert {r["status"] for r in first["rows"] + second["rows"]} == {"history"}
+
+
+def test_ai_preview_and_skip(service, monkeypatch):
+    job = call(service, "preview", rules=RULES, text="哪儿能看到呀")
+    for _ in range(100):
+        result = call(service, "result", job=job)
+        if result:
+            break
+        time.sleep(0.01)
+    assert result == {"reply": "请看置顶"}
+    assert not call(service, "status")
+    row = setup(service)
+    attempts = []
+
+    def generate(config, text, *_):
+        attempts.append(text)
+
+    monkeypatch.setattr(comment_ai, "generate", generate)
+    view = SimpleNamespace(
+        read=lambda: [Comment("a", time.time() - 2, "不相关", "1", "观众", False)]
+    )
+    for _ in range(2):
+        service.comments.process(row, view)
+    assert attempts == ["不相关"]
+    assert call(service, "status")[0]["receipts"][0]["status"] == "skipped"
+
+
+def test_legacy_paused(service):
+    legacy = '[{"keywords":"旧词","reply":"旧回复"}]'
+    service.db.execute(
+        "INSERT INTO monitors(platform,video,rules,enabled) VALUES('dy',?,?,1)",
+        (IDS["dy"], legacy),
+    )
+    comments.CommentService(service)
+    item = call(service, "status")[0]
+    assert not item["enabled"] and item["legacy"][0]["reply"] == "旧回复"
+    with pytest.raises(Problem, match="旧版"):
+        call(
+            service,
+            "enable",
+            id=item["id"],
+            confirmed=True,
+            video=IDS["dy"],
+            rules=item["rules"],
+        )
+    call(service, "save", id=item["id"], platform="dy", url=IDS["dy"], rules=RULES)
+    assert call(service, "status")[0]["rules"] == RULES
+
+
+def test_pause_during_inference(service, monkeypatch):
+    row = setup(service)
+
+    def generate(*args):
+        call(service, "pause", id=row["id"])
+        return "不能发送"
+
+    monkeypatch.setattr(comment_ai, "generate", generate)
+    service.comments.process(
+        row,
+        SimpleNamespace(
+            read=lambda: [Comment("c", time.time() - 2, "内容", "u", "观众", False)]
+        ),
+    )
+    assert not service.rows("SELECT * FROM comment_receipts")
 
 
 def test_links_and_secrets():
@@ -62,11 +273,13 @@ def test_links_and_secrets():
 
 
 def test_rules(service):
-    assert comments.match(RULES, "ａｂｃ步骤") == "请看置顶"
+    assert comments.validate(RULES) == RULES
     for rules in [
         [],
         [{"keywords": " ", "reply": "a"}],
-        RULES * 2,
+        dict(RULES, context=""),
+        dict(RULES, provider=0),
+        dict(RULES, instruction="长" * 601),
         [{"keywords": "q", "reply": "a\nb"}],
     ]:
         with pytest.raises(Problem):
@@ -89,8 +302,9 @@ def test_rules(service):
             video=IDS["dy"],
             rules=RULES,
         )
-    call(service, "save", id=row["id"], platform="dy", url=IDS["dy"], rules=RULES[:1])
-    assert call(service, "status")[0]["rules"] == RULES[:1]
+    changed = dict(RULES, instruction="只需要一句话")
+    call(service, "save", id=row["id"], platform="dy", url=IDS["dy"], rules=changed)
+    assert call(service, "status")[0]["rules"] == changed
 
 
 def test_cutoff_receipt_restart_and_recreation(service):
@@ -445,7 +659,8 @@ def test_no_match_never_touches_form(service):
         account="me",
     )
     assert (
-        service.comments.test_form(row, view) == "读取 2 条一级评论，命中 0 条，未试填"
+        service.comments.test_form(row, view)
+        == "读取 2 条一级评论，AI 未生成可用回复，未试填"
     )
 
 

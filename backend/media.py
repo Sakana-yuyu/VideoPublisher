@@ -113,13 +113,13 @@ def source(form):
 
 
 def render(image, key, mode):
-    size = SIZES[key]
-    if mode == "crop":
-        return ImageOps.fit(image, size, method=Image.Resampling.LANCZOS)
     if mode == "original":
         out = image.copy()
         out.thumbnail((2400, 2400))
         return out
+    size = SIZES[key]
+    if mode == "crop":
+        return ImageOps.fit(image, size, method=Image.Resampling.LANCZOS)
     if mode != "blur":
         raise Problem("未知封面模式")
     bg = ImageOps.fit(image, size).filter(ImageFilter.GaussianBlur(36))
@@ -130,14 +130,28 @@ def render(image, key, mode):
 
 def covers(form, folder=None):
     image = source(form)
+    wide = ratio = None
     results = {}
     rendered = {}
-    for key in form["platforms"]:
-        size = SIZES[key] if form["mode"] != "original" else image.size
+    keys = list(form["platforms"])
+    if form.get("ratioCover") and {"dy", "bili"}.intersection(keys):
+        keys.append("ratio")
+    for key in keys:
+        current = image
+        if key == "ratio" or (key == "xhs" and form.get("ratioCover")):
+            if ratio is None:
+                ratio = source({"cover": form["ratioCover"]})
+            current = ratio
+        elif form.get("wideCover") and SIZES[key][0] > SIZES[key][1]:
+            if wide is None:
+                wide = source({"cover": form["wideCover"]})
+            current = wide
+        size = (id(current), SIZES[key] if current is image else current.size)
         if size in rendered:
             results[key] = rendered[size]
             continue
-        out = render(image, key, form["mode"])
+        # 单独选择的横图按原图交给平台，避免重复裁剪。
+        out = render(current, key, form["mode"] if current is image else "original")
         buf = io.BytesIO()
         for quality in (92, 84, 72, 60):
             buf.seek(0)

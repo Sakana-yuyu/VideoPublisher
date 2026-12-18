@@ -17,6 +17,7 @@ class Comment:
     uid: str
     name: str
     has_reply: bool
+    parent: str = ""
 
 
 # 仅在指定作品页中找一级评论。B 站新版评论使用开放的 Shadow DOM。
@@ -107,6 +108,8 @@ class VideoPage:
         self.account = self.author = self.oid = ""
         self.batches = []
         self.comments = {}
+        self.threads = []
+        self.more = False
         page.on("response", self.observe)
 
     def observe(self, response):
@@ -162,6 +165,7 @@ class VideoPage:
                     and query.get("aweme_id") == [self.video]
                     and obj.get("status_code") == 0
                 ):
+                    self.more = bool(obj.get("has_more"))
                     self.batches.append(("", obj.get("comments") or []))
             elif self.key == "xhs":
                 if "/user/self" in path and isinstance(data, dict):
@@ -171,6 +175,7 @@ class VideoPage:
                     and query.get("note_id") == [self.video]
                     and obj.get("code") == 0
                 ):
+                    self.more = bool(data.get("has_more"))
                     self.batches.append(("", data.get("comments") or []))
             else:
                 if path.endswith("/web-interface/nav") and data.get("isLogin"):
@@ -229,7 +234,7 @@ class VideoPage:
             raise Problem("无法确认该作品属于当前账号，请核对登录和视频链接")
         self.account = account
 
-    def read(self):
+    def read(self, *, pages=1):
         page = self.page
         page.goto(self.url, wait_until="domcontentloaded", timeout=45000)
         page.set_default_timeout(5000)
@@ -267,6 +272,25 @@ class VideoPage:
             ):
                 break
         self.guard()
+        for _ in range(pages - 1):
+            if not self.more:
+                break
+            rows = page.locator(ROWS[self.key]).filter(visible=True)
+            if not rows.count():
+                break
+            previous = len(self.batches)
+            rows.last.scroll_into_view_if_needed(timeout=3000)
+            rows.last.hover(timeout=3000)
+            page.mouse.wheel(0, 800)
+            for _ in range(8):
+                page.wait_for_timeout(300)
+                self.drain()
+                if len(self.batches) > previous:
+                    break
+            if len(self.batches) == previous:
+                break
+        if pages > 1:
+            self.guard()
         if self.key == "bili":
             latest = words(
                 page.locator(
@@ -298,6 +322,29 @@ class VideoPage:
                     continue
                 item = parse_comment(self.key, obj, self.account)
                 self.comments[item.cid] = item
+                if pages > 1 and self.key in ("xhs", "dy"):
+                    for reply in (
+                        obj.get(
+                            "sub_comments" if self.key == "xhs" else "reply_comment"
+                        )
+                        or []
+                    ):
+                        try:
+                            sub = parse_comment(self.key, reply, self.account)
+                        except Problem:
+                            continue
+                        if sub.cid != item.cid:
+                            self.threads.append(
+                                Comment(
+                                    sub.cid,
+                                    sub.created,
+                                    sub.text,
+                                    sub.uid,
+                                    sub.name,
+                                    True,
+                                    item.cid,
+                                )
+                            )
         if not valid:
             raise Problem("无法读取该视频的评论列表，请检查作品权限或网页变化")
         return list(self.comments.values())

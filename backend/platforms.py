@@ -1,10 +1,12 @@
 """仅操作创作者网页。校验失败时不猜测、不重复点击发布。"""
 
+import io
 import re
 import time
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
+from PIL import Image
 from playwright.sync_api import sync_playwright, Error, TimeoutError
 from media import Problem
 
@@ -81,7 +83,7 @@ def visible(scope, css):
 
 def words(scope, pattern):
     return (
-        scope.get_by_text(re.compile("^(?:" + pattern + ")$"))
+        scope.get_by_text(re.compile(r"^\s*(?:" + pattern + r")\s*$"))
         .filter(visible=True)
         .first
     )
@@ -280,11 +282,30 @@ def fill_text(area, key, form):
     return [(editor, content)] + ([(title, value)] if has_title else [])
 
 
+BILI_DECLARATIONS = (
+    "内容无需标注",
+    "含AI生成内容",
+    "含虚构演绎内容",
+    "内容含营销信息",
+    "个人观点，仅供参考",
+)
+
+
 def bilibili_options(area, form):
     # 只有在用户明确选择后才操作版权字段。
     kind = form["copyright"]
-    choice = words(area, re.escape(kind))
-    choice.click()
+    declaration = visible(area, 'input[placeholder*="创作声明"]')
+    if declaration.count():
+        value = "内容为转载" if kind == "转载" else form.get("declaration")
+        if kind == "自制" and value not in BILI_DECLARATIONS:
+            raise Problem("请在投稿设置中选择 B 站创作声明")
+        if declaration.input_value() != value:
+            declaration.click()
+            words(area, re.escape(value)).click()
+            area.wait_for_timeout(450)
+        verify_text(declaration, value)
+    else:
+        words(area, re.escape(kind)).click()
     if kind == "转载":
         box = ready(
             area,
@@ -307,6 +328,25 @@ def bilibili_options(area, form):
         'input[placeholder*="标签"],input[placeholder*="回车"],.tag-input input,.tag-input-wrp input',
         "找不到标签输入框",
     )
+    if declaration.count() and area.locator(".tag-input-wrp .tag-pre-wrp").count():
+        # 去掉平台根据文件名自动添加的无关标签，保留已有的同名话题。
+        items = area.locator(".tag-input-wrp .label-item-v2-container")
+
+        def selected():
+            return [s.strip().lstrip("#") for s in items.all_inner_texts()]
+
+        for index, tag in reversed(list(enumerate(selected()))):
+            if tag not in form["tags"]:
+                items.nth(index).locator(".close").click()
+                area.wait_for_timeout(180)
+        for tag in form["tags"]:
+            if tag not in selected():
+                tag_input.fill(tag)
+                tag_input.press("Enter")
+                area.wait_for_timeout(350)
+        if tag_input.input_value() or set(selected()) != set(form["tags"]):
+            raise Problem("B 站标签与设置不一致，请检查数量与名称")
+        return
     for tag in form["tags"]:
         if (
             not words(area, re.escape(tag)).is_visible()
@@ -337,7 +377,89 @@ def visual(scope, css=None):
         })).filter(Boolean)""")
 
 
-def set_cover(area, key, path, seconds=35):
+def wait_cover(area, preview, old, seconds):
+    stop = time.monotonic() + seconds
+    while time.monotonic() < stop:
+        area.wait_for_timeout(450)
+        if set(visual(area, preview)) - old:
+            return
+    raise Problem("未确认自定义封面回显，已阻止提交")
+
+
+def upload_canvas(area, selector, file_input, path):
+    # 等编辑器完成初始化，并验证新图片已画入当前比例的画布。
+    canvas = ready(area, selector, "未找到封面画布")
+    area.wait_for_timeout(1200)
+    before = canvas.screenshot()
+    file_input.set_input_files(path)
+    area.wait_for_timeout(2000)
+    for _ in range(16):
+        if canvas.screenshot() != before:
+            return
+        area.wait_for_timeout(400)
+    raise Problem("图片未载入封面画布，已停止")
+
+
+def modern_cover(area, key, path, ratio, seconds):
+    if key == "dy" and visible(area, '[class*="coverControl-"]').count():
+        controls = area.locator('[class*="coverControl-"]')
+        portrait = controls.filter(has_text="竖封面")
+        horizontal = controls.filter(has_text="横封面")
+        old = set(visual(portrait))
+        old_horizontal = set(visual(horizontal))
+        portrait.locator('[class^="cover-"]').first.click()
+        file_input = area.locator(
+            '[class*="selectArea-"]:visible input.semi-upload-hidden-input'
+        )
+        upload_canvas(area, "canvas.lower-canvas", file_input, path)
+        if ratio:
+            area.get_by_role("button", name="设置横封面", exact=True).click()
+            area.wait_for_timeout(700)
+            upload_canvas(area, "canvas.lower-canvas", file_input, ratio)
+        done = area.get_by_role("button", name="完成", exact=True)
+        done.click()
+        done.wait_for(state="hidden")
+        stop = time.monotonic() + seconds
+        while time.monotonic() < stop:
+            area.wait_for_timeout(450)
+            if set(visual(portrait)) - old and (
+                not ratio or set(visual(horizontal)) - old_horizontal
+            ):
+                return True
+        raise Problem("未确认抖音封面回显")
+    if key == "bili" and visible(area, ".cover-main .cover-slot").count():
+        preview = ".cover-main"
+        old = set(visual(area, preview))
+        visible(area, ".cover-main .cover-slot").click()
+        modal = ready(area, ".cover-editor", "未找到 B 站封面制作窗口")
+        file_input = modal.locator('.cover-upload input[accept*="image"]')
+        if modal.locator("input[type=checkbox]:checked").count() and ratio:
+            raise Problem("双比例同步改动已启用，请关闭后再使用独立封面")
+        upload_canvas(area, ".editor_4_3", file_input, ratio or path)
+        if not modal.locator("input[type=checkbox]:checked").count():
+            modal.locator(".editor_16_9").click()
+            area.wait_for_timeout(700)
+            upload_canvas(area, ".editor_16_9", file_input, path)
+    elif key == "xhs" and visible(area, ".cover-plugin-preview .default").count():
+        preview = ".cover-plugin-preview .default"
+        old = set(visual(area, preview))
+        visible(area, preview).hover()
+        ready(area, ".cover-edit-entry", "找不到小红书编辑封面入口").click()
+        modal = ready(area, ".cover-modal", "未找到小红书封面编辑器")
+        modal.locator('input.upload-input[accept*="image"]').set_input_files(path)
+        modal.locator(".uploaded-thumbnail").wait_for()
+        area.wait_for_timeout(1600)
+    else:
+        return False
+    words(modal, "完成").click()
+    modal.wait_for(state="hidden")
+    wait_cover(area, preview, old, seconds)
+    return True
+
+
+def set_cover(area, key, path, seconds=35, ratio=None):
+    if modern_cover(area, key, path, ratio, seconds):
+        return
     entry = {
         "dy": 'div:has-text("选择封面"):not(:has(div,span)), [class*="cover"] button:has-text("封面")',
         "xhs": ".cover-plugin-preview .operator, .cover-plugin-preview .cover",
@@ -417,6 +539,9 @@ def submit_button(area, key):
     if key == "bili":
         return words(area, "立即投稿|提交稿件|立即提交")
     if key == "xhs" and visible(area, "xhs-publish-btn").count():
+        real = area.get_by_role("button", name="发布", exact=True)
+        if real.count() == 1 and real.is_visible():
+            return real
         return visible(area, "xhs-publish-btn")
     if key == "wx":
         return (
@@ -442,7 +567,7 @@ def receipt(page, key):
         trusted(f, key)
         and words(
             f,
-            "投稿成功[！!]?|发布成功[！!]?|笔记发布成功|稿件提交成功|作品发布成功|发表成功|视频发布成功|Your video has been posted[.!]?|Video posted[.!]?",
+            "投稿成功[！!]?|发布成功[！!]?|笔记发布成功[！!]?|稿件(?:提交|投递)成功[！!]?|作品发布成功|发表成功|视频发布成功|Your video has been posted[.!]?|Video posted[.!]?",
         ).is_visible()
         for f in page.frames
     )
@@ -479,6 +604,13 @@ def upload_finished(area, key):
         "重新上传|上传成功|上传完成|视频上传成功|更换视频|重新选择|上传完成！|上传完成 100%|100%|Uploaded|Upload complete|Replace video|Replace",
     ).is_visible():
         return True
+    if key == "xhs":
+        return (
+            area.locator(".video-plugin-title-action")
+            .filter(has_text=re.compile(r"^\s*重新上传\s*$"), visible=True)
+            .count()
+            == 1
+        )
     if key == "wx":
         btn = submit_button(area, key)
         return (
@@ -620,15 +752,68 @@ def publish_page(page, key, form, cover, stage, commit, rehearsal=False, limit=3
     fields = fill_text(area, key, form)
     if key == "bili":
         stage("设置版权、分区和标签")
-        bilibili_options(area, form)
+        if not visible(area, 'input[placeholder*="创作声明"]').count():
+            bilibili_options(area, form)
     stage("上传并核对封面")
-    set_cover(area, key, cover)
+    set_cover(area, key, cover, ratio=form.get("ratioSnapshot"))
+    if key == "bili" and visible(area, 'input[placeholder*="创作声明"]').count():
+        bilibili_options(area, form)
     stage("核对发布信息")
     button = submit_button(area, key)
     button.wait_for(timeout=15000)
+    if form.get("showBrowser") is True:
+        area.wait_for_timeout(3500)
     for field, value in fields:
         verify_text(field, value)
+    if key == "bili" and visible(area, 'input[placeholder*="创作声明"]').count():
+        verify_text(
+            visible(area, 'input[placeholder*="创作声明"]'),
+            "内容为转载" if form["copyright"] == "转载" else form["declaration"],
+        )
     finish(page, area, key, button, commit, rehearsal, limit)
+
+
+def xhs_position(button):
+    # 封闭组件同时包含暂存和发布，默认居中点击会落在两个按钮之间。
+    if not button.evaluate("e=>e.matches('xhs-publish-btn')"):
+        return {}
+    if not button.get_attribute("submit-text"):
+        if button.inner_text().strip() == "发布":
+            return {}
+        raise Problem("无法识别小红书发布组件")
+    if any(
+        button.get_attribute(k) != v
+        for k, v in {
+            "submit-text": "发布",
+            "is-publish": "true",
+            "submit-disabled": "false",
+            "submit-loading": "false",
+        }.items()
+    ):
+        raise Problem("小红书暂时无法发布，请核实表单")
+    image = Image.open(io.BytesIO(button.screenshot(scale="css"))).convert("RGB")
+    w, h = image.size
+    if not (180 <= w <= 1600 and 40 <= h <= 160):
+        raise Problem("小红书按钮区域大小异常")
+    # 只接受一个尺寸、位置与红色主按钮相符的区域，页面变化时停止。
+    mask = Image.new("1", image.size)
+    mask.putdata(
+        [r > 215 and g < 80 and b < 130 for r, g, b in image.get_flattened_data()]
+    )
+    box = mask.getbbox()
+    if box:
+        left, top, right, bottom = box
+        width, height = right - left, bottom - top
+        center = (left + right) // 2
+        if (
+            84 <= width <= 180
+            and 30 <= height <= 60
+            and abs((top + bottom) / 2 - h / 2) <= 8
+            and mask.histogram()[1] > width * height * 0.7
+            and (button.get_attribute("is-save-draft") != "true" or left > w / 2)
+        ):
+            return {"position": {"x": center, "y": (top + bottom) // 2}}
+    raise Problem("无法唯一定位小红书红色发布按钮，已停止")
 
 
 def finish(page, area, key, button, commit, rehearsal, limit):
@@ -636,13 +821,23 @@ def finish(page, area, key, button, commit, rehearsal, limit):
         raise LoginRequired("平台要求重新验证，请在账号管理处理")
     if not button.is_enabled() or button.get_attribute("aria-disabled") == "true":
         raise Problem("平台禁止提交，请检查必填项和内容声明")
-    button.click(trial=True, timeout=8000)
+    options = xhs_position(button) if key == "xhs" else {}
+    button.click(trial=True, timeout=8000, **options)
     if rehearsal:
         return
     # 必须先持久化提交边界，掉电或回执丢失不会导致自动重投。
     prior_receipt = receipt(page, key)
+    if options:
+        # 悬停动画和非整数缩放会让红色边缘偏移几个像素。再次定位并使用最新中心。
+        current = xhs_position(button)
+        if not current or any(
+            abs(current["position"][axis] - options["position"][axis]) > 5
+            for axis in ("x", "y")
+        ):
+            raise Problem("发布按钮位置发生变化，已停止")
+        options = current
     commit()
-    button.click(timeout=10000)
+    button.click(timeout=10000, **options)
     confirmed = False
     end = time.monotonic() + min(65, limit)
     while time.monotonic() < end:
@@ -672,5 +867,5 @@ def finish(page, area, key, button, commit, rehearsal, limit):
 
 
 def run(folder, key, form, cover, stage, commit, rehearsal):
-    with browser(folder, key) as page:
+    with browser(folder, key, show=form.get("showBrowser") is True) as page:
         publish_page(page, key, form, cover, stage, commit, rehearsal)

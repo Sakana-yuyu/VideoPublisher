@@ -33,32 +33,30 @@ try {
     $root=[System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
     $null=Find-PublisherControl $root '后台服务运行中'
     Invoke-PublisherButton $root '评论助手'
-    $null=Find-PublisherControl $root '新建回复规则'
-    $null=Find-PublisherControl $root '保存规则' Button
-    Invoke-PublisherButton $root '添加一组关键词和回复'
-    $null=Find-PublisherControl $root '移除第2组' Button
+    foreach($label in '批量导入','同步作品','模型服务','统一评论','MCP 服务','开启所选','暂停所选'){
+        $null=Find-PublisherControl $root $label Button
+    }
+    Invoke-PublisherButton $root '模型服务'
+    $null=Find-PublisherControl $root '新增服务' Button
+    $null=Find-PublisherControl $root '保存服务' Button
+    Invoke-PublisherButton $root '关闭'
     if ($CheckCommentSave) {
         if ($Binary -notlike '*v03smoke*') {throw '保存测试只在隔离构建中执行'}
-        Invoke-PublisherButton $root '移除第2组'
-        $inputs=@($root.FindAll($desc,$all) | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit'})
-        if($inputs.Count -ne 4){throw "评论表单字段数量异常 $($inputs.Count)"}
-        $values=@([DateTime]::UtcNow.Ticks.ToString(),'教程，步骤','详见置顶说明','求教程')
-        for($n=0;$n -lt 4;$n++){
-            $inputs[$n].GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($values[$n])
-        }
-        $null=Find-PublisherControl $root '详见置顶说明' Text
-        Invoke-PublisherButton $root '保存规则'
-        $null=Find-PublisherControl $root $values[0]
+        Invoke-PublisherButton $root '批量导入'
+        $field=Find-PublisherControl $root '每行一条完整视频链接或作品 ID*' Edit
+        $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue([DateTime]::UtcNow.Ticks.ToString())
+        Invoke-PublisherButton $root '导入视频'
         $null=Find-PublisherControl $root '已保存，尚未开启'
-        $null=Find-PublisherControl $root '试填不发送' Button
-        Invoke-PublisherButton $root '试填不发送'
-        $null=Find-PublisherControl $root '*请先在账号管理中登录对应平台*'
-        $null=Find-PublisherControl $root '已保存，尚未开启'
-        Write-Output '断网试填按钮与未登录拦截通过'
-        Write-Output '桌面模拟匹配、保存规则、默认未开启通过'
+        Invoke-PublisherButton $root '编辑背景'
+        $field=Find-PublisherControl $root '视频背景*' Edit
+        $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('视频介绍免费的 Windows 补丁')
+        $null=Find-PublisherControl $root '生成预览' Button
+        Invoke-PublisherButton $root '保存设置'
+        $null=Find-PublisherControl $root '*规则已更新，请重新开启*'
+        Write-Output '导入、单视频设置和默认暂停通过'
     }
     Invoke-PublisherButton $root '返回编辑'
-    Write-Output '评论助手入口、多组规则编辑通过'
+    Write-Output '评论助手、云端服务与多选控件通过'
     foreach ($name in '微信视频号','快手','百家号','TikTok','YouTube') {
         $box=Find-PublisherControl $root $name CheckBox
         $toggle=$box.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)

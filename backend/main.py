@@ -20,7 +20,7 @@ LABEL = {
     "waiting": "等待执行",
     "running": "处理中",
     "sending": "提交中",
-    "submitted": "已提交，待平台审核",
+    "submitted": "已提交",
     "checked": "已检查，未提交",
     "failed": "失败",
     "unknown": "待核实",
@@ -42,6 +42,8 @@ def validate(form):
             raise Problem("请填写视频标题和简介")
     if "xhs" in selected and len(form["title"]) > 20:
         raise Problem("小红书标题请精简到 20 字以内")
+    if "dy" in selected and len(form["title"]) > 30:
+        raise Problem("抖音标题请精简到 30 字以内")
     if "bjh" in selected and len(form["title"]) > 30:
         raise Problem("百家号标题请精简到 30 字以内")
     short = form.get("wxShort", "").strip()
@@ -92,7 +94,7 @@ class Service:
             UPDATE tasks SET status='unknown',note='提交时意外退出，请核对创作者后台' WHERE status='sending';
             UPDATE tasks SET status='failed',note='提交前中断，可以重试' WHERE status='running';
             UPDATE tasks SET status='failed',note='退出时尚未执行，请手动重试' WHERE status='waiting' AND due<=created;
-            UPDATE accounts SET state='待检测' WHERE state IN ('登录中','检测中','已连接');
+            UPDATE accounts SET state='待检测' WHERE state IN ('登录中','检测中');
         """)
         self.active = set()
         self.shutdown = threading.Event()
@@ -146,6 +148,10 @@ class Service:
         paths = covers(form, self.images)
         if any(Path(p).stem != data["covers"].get(k) for k, p in paths.items()):
             raise Problem("封面与预览不符，请刷新预览")
+        form = form.copy()
+        form.pop("ratioSnapshot", None)
+        if "ratio" in paths:
+            form["ratioSnapshot"] = paths.pop("ratio")
         created = time.time()
         with self.lock:
             accounts = {
@@ -183,6 +189,8 @@ class Service:
             self.db.execute(
                 "UPDATE tasks SET status=?,note=? WHERE id=?", (status, note, ident)
             )
+            if status=="submitted":
+                self.comments.watch(ident)
 
     def execute(self, row):
         key, ident = row["platform"], row["id"]
@@ -209,6 +217,13 @@ class Service:
                 or fingerprint(row["cover"]) != Path(row["cover"]).stem
             ):
                 raise Problem("任务文件已发生变化，请重新建立任务")
+            extra = form.get("ratioSnapshot")
+            if (
+                extra
+                and key in ("dy", "bili")
+                and fingerprint(extra) != Path(extra).stem
+            ):
+                raise Problem("横版封面已发生变化，请重新建立任务")
             stage("检查账号与投稿入口")
             platforms.run(
                 self.profiles,
@@ -219,6 +234,7 @@ class Service:
                 commit,
                 bool(row["rehearsal"]),
             )
+            self.state(key, "已连接")
             if row["rehearsal"]:
                 self.change(ident, "checked", "表单和封面检查完成，未点击发布")
             elif committed:
@@ -271,6 +287,8 @@ class Service:
 
     def action(self, data):
         op = data["op"]
+        if op=="comment_local_models":
+            return self.comments.action(data)
         if op == "video":
             path = local(data["video"], VIDEO)
             im, info = frame(path, 0)
@@ -348,6 +366,10 @@ class Service:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:]==["--mcp"]:
+        from publisher_mcp import serve
+        serve()
+        sys.exit(0)
     service = Service(Path(sys.argv[1]))
     threading.Thread(target=service.schedule, daemon=True).start()
     for line in sys.stdin.buffer:

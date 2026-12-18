@@ -1,6 +1,6 @@
 {
   "productName": "VideoPublisher",
-  "version": "0.3.1",
+  "version": "0.1.0",
   "identifier": "local.videopublisher.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -27,7 +27,7 @@
     "active": true,
     "targets": ["nsis"],
     "icon": ["icons/icon.ico", "icons/icon.png"],
-    "resources": ["worker/", "../PostFlow-LICENSE"],
-    "windows": { "nsis": { "languages": ["SimpChinese"] } }
+    "resources": ["worker/", "../LICENSE", "../PostFlow-LICENSE"],
+    "windows": { "allowDowngrades": true, "nsis": { "languages": ["SimpChinese"] } }
   }
 }
