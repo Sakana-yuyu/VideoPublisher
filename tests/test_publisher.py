@@ -399,6 +399,24 @@ def test_bili_new_receipt(chrome):
     page.close()
 
 
+def test_bili_dismiss_local_drafts(chrome):
+    page = chrome.new_page()
+    page.set_content(
+        """
+        <div id="notice">
+          本地浏览器存在 3 个未提交的视频
+          <button>继续编辑</button>
+          <button onclick="window.skipped=true;document.querySelector('#notice').remove()">不用了</button>
+        </div>
+        <input type="file" accept=".mp4">
+        """
+    )
+    assert platforms.dismiss_bili_local_drafts(page) is True
+    assert page.evaluate("window.skipped") is True
+    assert platforms.dismiss_bili_local_drafts(page) is False
+    page.close()
+
+
 def test_xhs_closed_buttons(chrome):
     page = chrome.new_page()
     page.set_content("""<xhs-publish-btn style="display:block;height:90px;width:680px"

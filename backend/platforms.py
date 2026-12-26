@@ -52,6 +52,7 @@ PREVIEW = ':is(.cover-plugin-preview,.cover-v2-container,.cover-preview,.cover-b
 CHALLENGE = re.compile(
     "^(?:安全验证|请完成验证|拖动滑块|请依次点击|请完成拼图|请先登录|扫码登录|手机号登录|密码登录|短信登录|微信扫码登录|百度安全验证|Log in to TikTok|Sign in to continue|Security verification)"
 )
+BILI_LOCAL_DRAFTS = re.compile(r"本地浏览器存在\s*\d+\s*个未提交的视频")
 SITE_EDITORS = {
     "wx": ".input-editor[contenteditable=true],.input-editor [contenteditable=true]",
     "ks": 'textarea[placeholder*="描述"],[class*="description"] [contenteditable=true],[class*="editor"] [contenteditable=true]',
@@ -131,6 +132,21 @@ def challenge(page):
     )
 
 
+def dismiss_bili_local_drafts(page):
+    """关闭 B 站旧本地编辑恢复提示，避免新选择的文件停在投稿入口。"""
+    notice = page.get_by_text(BILI_LOCAL_DRAFTS).filter(visible=True)
+    if not notice.count():
+        return False
+    if notice.count() != 1:
+        raise Problem("哔哩哔哩未提交视频提示不唯一，已停止上传")
+    skip = page.get_by_text("不用了", exact=True).filter(visible=True)
+    if skip.count() != 1:
+        raise Problem("无法关闭哔哩哔哩旧本地编辑提示，已停止上传")
+    skip.click(timeout=5000)
+    notice.wait_for(state="hidden", timeout=8000)
+    return True
+
+
 def upload_area(page, key, login=False):
     end = time.monotonic() + (240 if login else 35)
     refresh = time.monotonic() + 12
@@ -139,6 +155,8 @@ def upload_area(page, key, login=False):
         if page.is_closed():
             break
         if not challenge(page) and trusted(page, key) and "/login" not in page.url:
+            if key == "bili":
+                dismiss_bili_local_drafts(page)
             found = find_upload(page, key)
             if found:
                 return found
