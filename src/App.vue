@@ -82,6 +82,7 @@ const empty = () => ({
   ratioCover: "",
   declaration: "",
   showBrowser: false,
+  biliStrictTags: false,
   second: 0,
   title: "",
   desc: "",
@@ -474,7 +475,11 @@ async function submit(rehearsal: boolean) {
   }
 }
 let off: (() => void) | undefined;
+function onKey(event: KeyboardEvent) {
+  if (event.key === "Escape" && dialog.value && !busy.value) dialog.value = "";
+}
 onMounted(async () => {
+  window.addEventListener("keydown", onKey);
   await refresh();
   interval = window.setInterval(refresh, 2000);
   if (!isTauri()) return;
@@ -517,6 +522,7 @@ onMounted(async () => {
   if (form.value.video) await loadVideo(form.value.video, false);
 });
 onUnmounted(() => {
+  window.removeEventListener("keydown", onKey);
   off?.();
   clearInterval(interval);
 });
@@ -846,6 +852,17 @@ onUnmounted(() => {
                     v-model="form.category"
                     placeholder="留空使用推荐，或输入主区/子区"
                 /></label>
+                <label class="inline">
+                  <input type="checkbox" v-model="form.biliStrictTags" />
+                  B 站严格匹配全部标签
+                </label>
+                <small>
+                  {{
+                    form.biliStrictTags
+                      ? "有标签未被接受时停止投稿。"
+                      : "自动补填一次。仍未生效的标签会记入发布记录，至少保留一个已接受的标签才会投稿。"
+                  }}
+                </small>
               </template>
             </template>
           </section>
@@ -1084,7 +1101,7 @@ onUnmounted(() => {
         </p>
         <p>
           5.
-          在「统一评论」设置后台静默同步间隔。同步只归档，映发投稿会自动勾选并填入背景，需确认开启才会回复新增一级评论。可选本机 Ollama 或云端模型，云端会收到背景和评论，可能产生费用。暂停后再开启会重新计时。
+          评论助手默认人工审核。选择视频和模型并开启后，新评论会生成草稿，只有勾选并确认后才公开发送。另选「自动发送」并确认会直接回复。云端模型会收到背景和评论，可能产生费用。
         </p>
         <p style="user-select: text">
           映发 · AGPL-3.0-only · 不提供担保。源码与许可全文可在

@@ -113,7 +113,7 @@ def get_sync_status(platform: Scope = "") -> list[dict]:
 def list_comments(
     platform: Scope = "", video: str = "", status: str = "", page: int = 0
 ) -> dict[str, Any]:
-    """按时间逆序查询本地评论。每页 30 条，从 0 开始。status 可选 history、self、thread、pending、sent、handled、unknown、skipped。"""
+    """按时间逆序查询本地评论。每页 30 条，从 0 开始。status 可选 waiting_review（全部待审核）、review、manual、blocked、queued、dismissed、history、self、thread、pending、sent、handled、unknown、skipped。"""
     return comment_feed.feed(rows, protect, platform, video, status, page=page)
 
 

@@ -291,6 +291,83 @@ BILI_DECLARATIONS = (
 )
 
 
+def bili_selected(items):
+    return [text.strip().lstrip("#").strip() for text in items.all_inner_texts()]
+
+
+def bili_set_tags(area, tags):
+    """只操作已选标签区。推荐词和输入框里的候选项均不算成功。"""
+    group = area.locator(".tag-input-wrp").filter(visible=True)
+    if group.count() != 1:
+        raise Problem("无法唯一确认 B 站标签区域，未投稿")
+    items = group.locator(".tag-pre-wrp .label-item-v2-container")
+    editor = ready(group, "input", "找不到 B 站标签输入框")
+    # 每次重新读取，避免异步重排后按旧下标误删用户指定的标签。
+    for _ in range(10):
+        current = bili_selected(items)
+        extra = next((name for name in current if name not in tags), None)
+        if extra is None:
+            break
+        if not extra:
+            raise Problem("B 站标签尚未加载完整，未投稿")
+        target = items.filter(
+            has_text=re.compile(r"^\s*#?\s*" + re.escape(extra) + r"\s*$")
+        )
+        if target.count() != 1 or target.locator(".close").count() != 1:
+            raise Problem("无法确认 B 站自动标签的移除按钮，未投稿")
+        target.locator(".close").click()
+        try:
+            target.wait_for(state="detached", timeout=2500)
+        except TimeoutError:
+            raise Problem("B 站自动标签未移除，未投稿") from None
+
+    accepted = set(bili_selected(items))
+    for tag in tags:
+        for attempt in range(2):
+            if tag in bili_selected(items):
+                break
+            editor.fill(tag)
+            editor.press("Enter")
+            # 慢回显先等待，未生效时仅补填该标签一次，不重传视频。
+            end = time.monotonic() + (1.5 if not attempt else 2.5)
+            while time.monotonic() < end:
+                area.wait_for_timeout(120)
+                if tag in bili_selected(items) and not editor.input_value().strip():
+                    break
+        if editor.input_value().strip():
+            raise Problem(f"B 站标签「{tag}」仍在输入框内，未投稿")
+        accepted.update(bili_selected(items))
+
+    area.wait_for_timeout(450)
+    accepted.update(bili_selected(items))
+
+    def verify(strict):
+        if group.count() != 1 or group.locator(".tag-pre-wrp").count() != 1:
+            raise Problem("B 站标签区域已变化，未投稿")
+        actual = bili_selected(items)
+        if not actual:
+            raise Problem("B 站未接受任何标签，请更换标签后重试")
+        if (
+            not group.locator(".tag-pre-wrp").is_visible()
+            or editor.input_value().strip()
+            or len(set(actual)) != len(actual)
+            or set(actual) - set(tags)
+            or accepted - set(actual)
+        ):
+            raise Problem("B 站存在多余、重复或丢失的标签，未投稿")
+        missing = [name for name in tags if name not in actual]
+        if strict and missing:
+            raise Problem(
+                "B 站未接受以下标签，严格模式已停止投稿：" + "、".join(missing)
+            )
+        note = "B 站已接受 " + "、".join(actual)
+        if missing:
+            note += "，已跳过 " + "、".join(missing)
+        return note
+
+    return verify
+
+
 def bilibili_options(area, form):
     # 只有在用户明确选择后才操作版权字段。
     kind = form["copyright"]
@@ -323,30 +400,13 @@ def bilibili_options(area, form):
         select.click()
         for section in form["category"].split("/"):
             words(area, re.escape(section.strip())).click()
+    if area.locator(".tag-input-wrp .tag-pre-wrp").count():
+        return bili_set_tags(area, form["tags"])
     tag_input = ready(
         area,
         'input[placeholder*="标签"],input[placeholder*="回车"],.tag-input input,.tag-input-wrp input',
         "找不到标签输入框",
     )
-    if declaration.count() and area.locator(".tag-input-wrp .tag-pre-wrp").count():
-        # 去掉平台根据文件名自动添加的无关标签，保留已有的同名话题。
-        items = area.locator(".tag-input-wrp .label-item-v2-container")
-
-        def selected():
-            return [s.strip().lstrip("#") for s in items.all_inner_texts()]
-
-        for index, tag in reversed(list(enumerate(selected()))):
-            if tag not in form["tags"]:
-                items.nth(index).locator(".close").click()
-                area.wait_for_timeout(180)
-        for tag in form["tags"]:
-            if tag not in selected():
-                tag_input.fill(tag)
-                tag_input.press("Enter")
-                area.wait_for_timeout(350)
-        if tag_input.input_value() or set(selected()) != set(form["tags"]):
-            raise Problem("B 站标签与设置不一致，请检查数量与名称")
-        return
     for tag in form["tags"]:
         if (
             not words(area, re.escape(tag)).is_visible()
@@ -750,14 +810,15 @@ def publish_page(page, key, form, cover, stage, commit, rehearsal=False, limit=3
         raise Problem("投稿页地址发生变化")
     stage("填写标题和简介")
     fields = fill_text(area, key, form)
-    if key == "bili":
+    check_tags = None
+    if key == "bili" and not visible(area, 'input[placeholder*="创作声明"]').count():
         stage("设置版权、分区和标签")
-        if not visible(area, 'input[placeholder*="创作声明"]').count():
-            bilibili_options(area, form)
+        check_tags = bilibili_options(area, form)
     stage("上传并核对封面")
     set_cover(area, key, cover, ratio=form.get("ratioSnapshot"))
     if key == "bili" and visible(area, 'input[placeholder*="创作声明"]').count():
-        bilibili_options(area, form)
+        stage("设置创作声明、分区并核对标签")
+        check_tags = bilibili_options(area, form)
     stage("核对发布信息")
     button = submit_button(area, key)
     button.wait_for(timeout=15000)
@@ -770,7 +831,15 @@ def publish_page(page, key, form, cover, stage, commit, rehearsal=False, limit=3
             visible(area, 'input[placeholder*="创作声明"]'),
             "内容为转载" if form["copyright"] == "转载" else form["declaration"],
         )
-    finish(page, area, key, button, commit, rehearsal, limit)
+    tag_note = ""
+
+    def confirm():
+        nonlocal tag_note
+        if check_tags:
+            tag_note = check_tags(form.get("biliStrictTags") is not False)
+
+    finish(page, area, key, button, commit, rehearsal, limit, confirm)
+    return tag_note
 
 
 def xhs_position(button):
@@ -816,13 +885,15 @@ def xhs_position(button):
     raise Problem("无法唯一定位小红书红色发布按钮，已停止")
 
 
-def finish(page, area, key, button, commit, rehearsal, limit):
+def finish(page, area, key, button, commit, rehearsal, limit, confirm=None):
     if challenge(page) or not trusted(area, key) or not trusted(page, key):
         raise LoginRequired("平台要求重新验证，请在账号管理处理")
     if not button.is_enabled() or button.get_attribute("aria-disabled") == "true":
         raise Problem("平台禁止提交，请检查必填项和内容声明")
     options = xhs_position(button) if key == "xhs" else {}
     button.click(trial=True, timeout=8000, **options)
+    if confirm:
+        confirm()
     if rehearsal:
         return
     # 必须先持久化提交边界，掉电或回执丢失不会导致自动重投。
@@ -868,4 +939,4 @@ def finish(page, area, key, button, commit, rehearsal, limit):
 
 def run(folder, key, form, cover, stage, commit, rehearsal):
     with browser(folder, key, show=form.get("showBrowser") is True) as page:
-        publish_page(page, key, form, cover, stage, commit, rehearsal)
+        return publish_page(page, key, form, cover, stage, commit, rehearsal)

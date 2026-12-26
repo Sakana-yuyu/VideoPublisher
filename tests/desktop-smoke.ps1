@@ -33,7 +33,7 @@ try {
     $root=[System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
     $null=Find-PublisherControl $root '后台服务运行中'
     Invoke-PublisherButton $root '评论助手'
-    foreach($label in '批量导入','同步作品','模型服务','统一评论','MCP 服务','开启所选','暂停所选'){
+    foreach($label in '批量导入','同步作品','模型服务','统一评论','MCP 服务','开启人工审核','暂停所选'){
         $null=Find-PublisherControl $root $label Button
     }
     Invoke-PublisherButton $root '模型服务'

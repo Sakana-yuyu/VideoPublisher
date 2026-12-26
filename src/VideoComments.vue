@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import ReviewEditor from "./ReviewEditor.vue";
+import { editable } from "./review";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronLeft, ChevronRight, MessagesSquare } from "lucide-vue-next";
 const props = defineProps<{
@@ -12,9 +14,10 @@ const props = defineProps<{
     uncertain: number;
   };
   synced?: number;
+  changes?: number;
   labels: Record<string, string>;
 }>();
-const emit = defineEmits<{ open: [] }>();
+const emit = defineEmits<{ open: []; refresh: []; notify: [text: unknown] }>();
 type Entry = {
   cid: string;
   created: number;
@@ -26,7 +29,27 @@ type Entry = {
 const rows = ref<Entry[]>([]),
   loading = ref(false),
   failed = ref(false),
+  restoring = ref(""),
   page = ref(0);
+async function restore(row: Entry) {
+  restoring.value = row.cid;
+  try {
+    await invoke("rpc", {
+      payload: {
+        op: "comment_review_restore",
+        items: [
+          { platform: props.item.platform, video: props.item.video, cid: row.cid },
+        ],
+      },
+    });
+    emit("notify", "已恢复到待审核，可继续修改或发送");
+    emit("refresh");
+  } catch (e) {
+    emit("notify", e);
+  } finally {
+    restoring.value = "";
+  }
+}
 const pages = computed(() => Math.ceil(props.item.total / 3));
 const time = (s: number) =>
   new Date(s * 1000).toLocaleString("zh-CN", {
@@ -72,6 +95,7 @@ watch(
       props.item.checked,
       props.item.uncertain,
       props.synced,
+      props.changes,
     ] as const,
   (v, old) => {
     if (!old || v.some((n, i) => old[i] !== n)) void load(page.value);
@@ -118,9 +142,23 @@ watch(
         }}</span>
       </div>
       <div class="text">{{ row.body }}</div>
-      <div v-if="row.reply" class="reply">
-        {{ row.status === "sent" ? "已回复" : "拟回复" }} · {{ row.reply }}
-      </div>
+      <ReviewEditor
+        v-if="editable(row.status)"
+        :row="{ ...row, platform: item.platform, video: item.video }"
+      />
+      <template v-else>
+        <div v-if="row.reply" class="reply">
+          {{ labels[row.status] || "拟回复" }} · {{ row.reply }}
+        </div>
+        <button
+          v-if="row.status === 'dismissed'"
+          class="link restore"
+          :disabled="!!restoring"
+          @click="restore(row)"
+        >
+          {{ restoring === row.cid ? "正在恢复…" : "恢复审核" }}
+        </button>
+      </template>
     </div>
   </section>
 </template>
@@ -202,5 +240,12 @@ svg {
 .reply {
   color: #5141b8;
   font-size: 13px;
+}
+.restore {
+  margin-top: 5px;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--purple);
 }
 </style>

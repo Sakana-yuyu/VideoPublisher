@@ -48,7 +48,9 @@ def call(s, op, **args):
 def setup(s, key="dy"):
     ident = call(s, "save", platform=key, url=IDS[key], rules=RULES)
     assert not call(s, "status")[0]["enabled"]
-    call(s, "enable", id=ident, confirmed=True, video=IDS[key], rules=RULES)
+    call(
+        s, "enable", id=ident, mode="auto", confirmed=True, video=IDS[key], rules=RULES
+    )
     s.db.execute("UPDATE monitors SET since=? WHERE id=?", (time.time() - 30, ident))
     return s.rows("SELECT * FROM monitors WHERE id=?", (ident,))[0]
 

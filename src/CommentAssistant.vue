@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted, watch, nextTick } from "vue";
+import {
+  computed,
+  ref,
+  onMounted,
+  onUnmounted,
+  watch,
+  nextTick,
+  provide,
+} from "vue";
+import { createReview, reviewKey, reviewLabels } from "./review";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import {
@@ -25,6 +34,7 @@ const sites = { dy: "抖音", xhs: "小红书", bili: "哔哩哔哩" };
 type Key = keyof typeof sites;
 type Rule = { context: string; instruction: string; provider: number };
 type Item = {
+  mode: "review" | "auto";
   published_at: number | null;
   published: number | null;
   id: number;
@@ -65,6 +75,8 @@ type Provider = {
   model: string;
 };
 type Meta = {
+  reviews?: number;
+  changes?: number;
   minutes?: number;
   backfill?: boolean;
   inbox?: Partial<
@@ -75,6 +87,7 @@ type Meta = {
   sync: Partial<Record<Key, { running: boolean; note: string }>>;
 };
 const labels = {
+  ...reviewLabels,
   thread: "楼中楼",
   sent: "已回复",
   skipped: "AI 跳过",
@@ -96,6 +109,15 @@ const platform = ref<Key>("dy"),
   items = ref<Item[]>([]),
   meta = ref<Meta>({ providers: [], sync: {} }),
   provider = ref(Number(localStorage.getItem("vp:reply-provider")) || 0);
+const replyMode = ref<"review" | "auto">("review");
+const reviewOnly = ref(false);
+const review = createReview(
+  () => items.value,
+  refresh,
+  (message) => emit("notify", message),
+);
+provide(reviewKey, review);
+const { selected: chosen, confirmList, busy: reviewBusy } = review;
 watch(provider, (id) => localStorage.setItem("vp:reply-provider", String(id)));
 const search = ref(""),
   filter = ref<
@@ -257,12 +279,31 @@ async function refresh() {
 onMounted(() => {
   void refresh();
   timer = window.setInterval(refresh, 3000);
+  window.addEventListener("keydown", onKey);
 });
 onUnmounted(() => {
   closed = true;
   clearInterval(timer);
+  window.removeEventListener("keydown", onKey);
 });
+function onKey(event: KeyboardEvent) {
+  if (event.key !== "Escape") return;
+  if (confirmList.value.length) {
+    if (!reviewBusy.value) confirmList.value = [];
+  } else if (dialog.value && !busy.value) close();
+}
+const replyTitle = (status: string) =>
+  status === "sent"
+    ? "已回复"
+    : status === "dismissed"
+      ? "已跳过"
+      : status === "unknown"
+        ? "待核实"
+        : status === "queued" || status === "sending"
+          ? "待发送"
+          : "回复草稿";
 watch(platform, () => {
+  replyMode.value = "review";
   initialized.clear();
   search.value = "";
   filter.value = "all";
@@ -433,6 +474,7 @@ function remove() {
 }
 function batch(enable: boolean) {
   return run(async () => {
+    const mode = replyMode.value;
     const list = enable ? startable.value : running.value;
     if (!list.length) return;
     const server = service(provider.value);
@@ -467,10 +509,12 @@ function batch(enable: boolean) {
             (server.protocol === "ollama"
               ? "）。将使用本机模型。"
               : "）。此服务可能产生费用。") +
-            "AI 生成的回复将直接公开发送，请确认是自己的作品。",
+            (mode === "auto"
+              ? "AI 生成的回复将直接公开发送，请确认是自己的作品。"
+              : "只为新增一级评论生成草稿，须由你勾选并确认后才会公开发送。"),
           {
-            title: "批量开启自动回复",
-            okLabel: "确认开启",
+            title: mode === "auto" ? "批量开启自动发送" : "开启人工审核",
+            okLabel: mode === "auto" ? "确认自动发送" : "开启人工审核",
             cancelLabel: "取消",
           },
         ))
@@ -478,6 +522,7 @@ function batch(enable: boolean) {
         return;
     }
     const n = await rpc<number>(enable ? "batch_enable" : "batch_pause", {
+      mode,
       platform: platform.value,
       selected: list.map((i) => ({
         id: i.id,
@@ -489,7 +534,17 @@ function batch(enable: boolean) {
       confirmed: enable,
     });
     selected.value = [];
-    emit("notify", (enable ? "已开启 " : "已暂停 ") + n + " 条视频");
+    replyMode.value = "review";
+    emit(
+      "notify",
+      (enable
+        ? mode === "auto"
+          ? "已开启自动发送 "
+          : "已开启人工审核 "
+        : "已暂停 ") +
+        n +
+        " 条视频",
+    );
   });
 }
 function preview() {
@@ -562,11 +617,32 @@ function history(item: Item, page = 0) {
 <template>
   <div class="list assistant">
     <div class="line modes">
-      <button :aria-pressed="!inboxView" @click="inboxView = false">
+      <button
+        :aria-pressed="!inboxView"
+        @click="
+          inboxView = false;
+          reviewOnly = false;
+        "
+      >
         <Film />视频管理
       </button>
-      <button :aria-pressed="inboxView" @click="inboxView = true">
+      <button
+        :aria-pressed="inboxView && !reviewOnly"
+        @click="
+          inboxView = true;
+          reviewOnly = false;
+        "
+      >
         <MessagesSquare />统一评论
+      </button>
+      <button
+        :aria-pressed="reviewOnly"
+        @click="
+          inboxView = true;
+          reviewOnly = true;
+        "
+      >
+        待审核 {{ meta.reviews || 0 }}
       </button>
       <div class="grow"></div>
       <button class="border" @click="dialog = 'mcp'">MCP 服务</button>
@@ -574,8 +650,21 @@ function history(item: Item, page = 0) {
         <Cloud />模型服务
       </button>
     </div>
+    <div v-if="chosen.length" class="line review-bar">
+      <b>已勾选 {{ chosen.length }} 条回复</b>
+      <button class="link" :disabled="reviewBusy" @click="review.clear">
+        取消勾选
+      </button>
+      <div class="grow"></div>
+      <button class="primary" :disabled="reviewBusy" @click="review.check">
+        批量确认发送
+      </button>
+    </div>
     <CommentInbox
       v-if="inboxView"
+      :key="String(reviewOnly)"
+      :review-only="reviewOnly"
+      :changes="meta.changes"
       :sync="meta.inbox || {}"
       :minutes="meta.minutes"
       :backfill="!!meta.backfill"
@@ -600,7 +689,7 @@ function history(item: Item, page = 0) {
             </button>
           </div>
           <div class="grow"></div>
-          <span class="origin">映发投稿自动勾选，确认开启后才会回复</span>
+          <span class="origin">映发投稿自动勾选，默认人工审核</span>
         </div>
         <div class="line tools">
           <div class="search grow">
@@ -613,7 +702,7 @@ function history(item: Item, page = 0) {
           <select v-model="filter" aria-label="筛选视频" :disabled="busy">
             <option value="all">全部视频</option>
             <option value="published">映发投稿</option>
-            <option value="running">回复中</option>
+            <option value="running">已开启</option>
             <option value="paused">已暂停</option>
             <option value="missing">待填背景</option>
             <option value="inbox">有评论记录</option>
@@ -654,6 +743,10 @@ function history(item: Item, page = 0) {
           >
           <span>已选 {{ picked.length }} / {{ visible.length }} 条</span>
           <div class="grow"></div>
+          <select v-model="replyMode" :disabled="busy" aria-label="回复模式">
+            <option value="review">人工审核</option>
+            <option value="auto">自动发送</option>
+          </select>
           <select
             aria-label="批量使用的回复模型"
             v-model="provider"
@@ -676,7 +769,7 @@ function history(item: Item, page = 0) {
             @click="batch(true)"
             :disabled="busy || !startable.length"
           >
-            <Play />开启所选
+            <Play />{{ replyMode === "auto" ? "开启自动发送" : "开启人工审核" }}
           </button>
         </div>
         <div v-if="!visible.length" class="blank">
@@ -696,7 +789,7 @@ function history(item: Item, page = 0) {
             }}
           </p>
           <p v-if="!search && filter === 'all'">
-            每条视频都有独立背景。勾选并确认开启后才会自动回复。
+            选择视频和模型，开启人工审核后只为新增评论生成草稿。
           </p>
         </div>
         <div v-if="visible.length" class="line video-pages">
@@ -751,7 +844,9 @@ function history(item: Item, page = 0) {
                 item.testing
                   ? "读取中"
                   : item.enabled
-                    ? "回复中"
+                    ? item.mode === "auto"
+                      ? "自动发送中"
+                      : "人工审核中"
                     : item.uncertain
                       ? "待核实"
                       : "已暂停"
@@ -806,9 +901,12 @@ function history(item: Item, page = 0) {
             </p>
             <VideoComments
               :item="item"
+              :changes="meta.changes"
               :labels="labels"
               :synced="meta.inbox?.[platform]?.checked"
               @open="history(item)"
+              @refresh="refresh"
+              @notify="emit('notify', $event)"
             />
           </div>
         </article>
@@ -831,9 +929,37 @@ function history(item: Item, page = 0) {
         </div>
       </section>
       <p>
-        同平台视频依次检查。仅回复开启后的新增一级评论，切换平台不会暂停运行中的任务。编辑前请先暂停所选视频。
+        人工审核仅为开启后的新增一级评论生成草稿。需勾选并确认后才会发送。切换模式请先暂停对应视频。
       </p>
     </template>
+    <div class="veil" v-if="confirmList.length">
+      <section role="dialog" aria-modal="true" class="popup card">
+        <h2>确认公开发送 {{ confirmList.length }} 条回复</h2>
+        <p>将使用以下文字逐条发送。未勾选的草稿不会发送。</p>
+        <div v-for="d in confirmList" :key="d.key" class="review-check">
+          <b>{{ sites[d.platform as Key] }} · {{ d.title }}</b>
+          <p>{{ d.author || "观众" }} · {{ d.body }}</p>
+          <strong>{{ d.reply }}</strong>
+        </div>
+        <div class="line footer">
+          <button
+            class="border"
+            :disabled="reviewBusy"
+            @click="confirmList = []"
+          >
+            返回修改
+          </button>
+          <div class="grow"></div>
+          <button
+            class="primary"
+            :disabled="reviewBusy"
+            @click="review.apply('send', confirmList)"
+          >
+            确认公开发送 {{ confirmList.length }} 条
+          </button>
+        </div>
+      </section>
+    </div>
     <div class="veil" v-if="dialog">
       <section role="dialog" aria-modal="true" class="popup card">
         <button
@@ -1093,7 +1219,7 @@ function history(item: Item, page = 0) {
           <h2>评论库</h2>
           <p>{{ editing.title || editing.video }}</p>
           <p v-if="!logs.length" class="sample">
-            暂无记录。可在视频列表点击「只读入库」，或开启自动回复后等待下一轮检查。
+            暂无记录。可在视频列表点击「只读入库」，或开启人工审核后等待下一轮检查。
           </p>
           <article v-for="log in logs" :key="log.cid" class="record">
             <div class="line">
@@ -1102,7 +1228,9 @@ function history(item: Item, page = 0) {
               <strong>{{ labels[log.status] }}</strong>
             </div>
             <p>{{ log.body }}</p>
-            <p v-if="log.reply" class="sample">AI 回复 · {{ log.reply }}</p>
+            <p v-if="log.reply" class="sample">
+              {{ replyTitle(log.status) }} · {{ log.reply }}
+            </p>
           </article>
           <div class="line footer">
             <button
@@ -1138,6 +1266,7 @@ function history(item: Item, page = 0) {
   font-size: 14px;
 }
 .modes {
+  flex-wrap: wrap;
   margin: 0 0 16px;
 }
 .modes button {
@@ -1218,7 +1347,33 @@ function history(item: Item, page = 0) {
 .collection {
   padding-block: 0;
 }
+.review-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #f0eefe;
+  color: #5042bc;
+  border: 1px solid #dfdafd;
+  border-radius: 12px;
+  padding: 10px 16px;
+  margin-bottom: 12px;
+  font-size: 14px;
+}
+.review-check {
+  margin: 12px 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.review-check strong {
+  display: block;
+  margin-top: 10px;
+  color: var(--purple);
+}
 .batch {
+  flex-wrap: wrap;
   position: sticky;
   top: 0;
   z-index: 1;
@@ -1227,6 +1382,9 @@ function history(item: Item, page = 0) {
   padding: 16px 0;
   color: var(--quiet);
   font-size: 13px;
+}
+.review-bar ~ .collection .batch {
+  position: static;
 }
 .tools select {
   width: auto;

@@ -13,6 +13,7 @@ import comment_catalog
 import comment_center
 import comment_feed
 import comment_pages
+import comment_review
 import platforms
 from comment_ai import validate
 from comment_store import Store
@@ -100,6 +101,7 @@ class CommentService:
         """)
 
         self.store = Store(service, protect, target)
+        self.review = comment_review.Review(self)
         self.sync = {}
         self.last_scan = {}
         self.backfill = None
@@ -318,8 +320,13 @@ class CommentService:
                         raise Problem("请先补充视频背景 " + s["video"])
                     config = validate({**config, "provider": data["provider"]})
                     self.sql(
-                        "UPDATE monitors SET rules=?,enabled=1,since=?,due=0,checked=0,revision=revision+1,note='等待首次检查' WHERE id=?",
-                        (json.dumps(config, ensure_ascii=False), now, s["id"]),
+                        "UPDATE monitors SET rules=?,mode=?,enabled=1,since=?,due=0,checked=0,revision=revision+1,note='等待首次检查' WHERE id=?",
+                        (
+                            json.dumps(config, ensure_ascii=False),
+                            comment_review.mode(data),
+                            now,
+                            s["id"],
+                        ),
                     )
                 else:
                     self.sql(
@@ -409,6 +416,8 @@ class CommentService:
 
             return {
                 "providers": self.store.servers(),
+                "reviews": self.review.summary(),
+                "changes": self.app.db.total_changes,
                 "minutes": self.minutes,
                 "backfill": self.backfill is not None,
                 "sync": self.sync.copy(),
@@ -452,6 +461,13 @@ class CommentService:
                 target=self.sync_job, args=(key, False), daemon=True
             ).start()
             return
+        if op in (
+            "comment_review_send",
+            "comment_review_skip",
+            "comment_review_save",
+            "comment_review_restore",
+        ):
+            return self.review.action(data)
         if op in ("comment_batch_enable", "comment_batch_pause"):
             return self.batch(data)
         if op in ("comment_preview", "comment_analyze"):
@@ -484,7 +500,7 @@ class CommentService:
                 self.preview = None
             return result
         if op == "comment_status":
-            items = self.rows("""SELECT id,platform,video,rules,enabled,checked,since,note,revision,
+            items = self.rows("""SELECT id,platform,video,rules,enabled,mode,checked,since,note,revision,
             (SELECT published_at FROM video_times d WHERE d.platform=m.platform AND d.video=m.video) AS published_at,
             (SELECT task FROM published_links l WHERE l.platform=m.platform AND l.video=m.video) AS published,
             (SELECT title FROM video_titles t WHERE t.platform=m.platform AND t.video=m.video) AS title,
@@ -577,8 +593,8 @@ class CommentService:
                 ).start()
                 return
             self.sql(
-                "UPDATE monitors SET enabled=1,since=?,due=0,checked=0,revision=revision+1,note='等待首次检查' WHERE id=?",
-                (time.time(), ident),
+                "UPDATE monitors SET mode=?,enabled=1,since=?,due=0,checked=0,revision=revision+1,note='等待首次检查' WHERE id=?",
+                (comment_review.mode(data), time.time(), ident),
             )
         else:
             raise Problem("未知评论操作")
@@ -586,7 +602,7 @@ class CommentService:
     def tick(self):
         if len(self.app.active) >= 3 or self.app.shutdown.is_set():
             return
-        if self.background_jobs():
+        if self.review.tick() or self.background_jobs():
             return
         due = self.rows(
             "SELECT * FROM monitors WHERE enabled=1 AND due<=? ORDER BY due,id",
@@ -623,6 +639,8 @@ class CommentService:
         generated = 0
         items = view.read()
         self.store.ingest(row, items, getattr(view, "account", None))
+        if row.get("mode") != "auto":
+            return "人工审核中，新增评论将生成草稿，等待确认"
         for item in items:
             if not self.live(row) or sent >= 3 or generated >= 8:
                 break
@@ -661,20 +679,23 @@ class CommentService:
                     break
                 if not self.store.reserve(pk, reply):
                     continue
-            status = "unknown"
-            try:
-                if submit():
-                    status = "sent"
-            finally:
-                with self.app.lock:
-                    self.sql(
-                        "UPDATE comment_receipts SET status=? WHERE platform=? AND video=? AND cid=?",
-                        (status, *pk),
-                    )
-                    if status != "sent":
-                        raise Problem("发送结果待核实，已暂停且不会重发")
+            self.submit(pk, submit)
             sent += 1
         return f"本轮已回复 {sent} 条" if sent else "检查完成，暂无需要回复的新评论"
+
+    def submit(self, pk, submit):
+        status = "unknown"
+        try:
+            if submit():
+                status = "sent"
+        finally:
+            with self.app.lock:
+                self.sql(
+                    "UPDATE comment_receipts SET status=? WHERE platform=? AND video=? AND cid=?",
+                    (status, *pk),
+                )
+                if status != "sent":
+                    raise Problem("发送结果待核实，已暂停且不会重发")
 
     def test_form(self, row, view):
         rules = validate(json.loads(row["rules"]))

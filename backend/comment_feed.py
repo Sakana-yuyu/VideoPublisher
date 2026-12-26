@@ -38,7 +38,11 @@ def feed(
     ]:
         if v:
             if v == "unreplied" and field == STATE:
-                filters.append(STATE + " IN ('pending','history')")
+                filters.append(
+                    STATE + " IN ('pending','history','review','manual','blocked')"
+                )
+            elif v == "waiting_review" and field == STATE:
+                filters.append(STATE + " IN ('review','manual','blocked')")
             else:
                 filters.append(field + "=?")
                 args.append(v)

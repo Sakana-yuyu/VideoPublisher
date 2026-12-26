@@ -240,6 +240,124 @@ def test_flow(chrome, key, data):
     page.close()
 
 
+def bili_editor(chrome):
+    page = offline(chrome, "bili")
+    page.locator("input[placeholder=标签]").evaluate(
+        """e => {
+          e.outerHTML = '<input placeholder="创作声明" value="内容含营销信息">' +
+            '<div class="tag-input-wrp"><div class="tag-pre-wrp"></div>' +
+            '<input placeholder="回车添加标签"></div><div>音乐制作</div>';
+          const selected = document.querySelector('.tag-pre-wrp');
+          window.addTag = name => {
+            const row = document.createElement('div');
+            row.className = 'label-item-v2-container';
+            row.innerHTML = '<span></span><button class="close"></button>';
+            row.firstChild.textContent = name;
+            row.lastChild.onclick = () => row.remove();
+            selected.append(row);
+          };
+          ['坂井泉水', '#AI翻唱', '纯人声', '阿卡贝拉'].forEach(addTag);
+          window.attempts = {};
+          document.querySelector('.tag-input-wrp input').onkeydown = event => {
+            if (event.key !== 'Enter') return;
+            const tag = event.target.value;
+            attempts[tag] = (attempts[tag] || 0) + 1;
+            if (tag === '残留') return;
+            event.target.value = '';
+            if (tag === '音乐制作' || (tag === 'RVC' && attempts[tag] === 1)) return;
+            setTimeout(() => addTag(tag), tag === 'SakanaVC' ? 650 : 20);
+          };
+        }"""
+    )
+    return page
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_bili_tag_submission(chrome, data, strict):
+    page = bili_editor(chrome)
+    f = dict(
+        data["form"],
+        declaration="内容含营销信息",
+        tags=["AI翻唱", "SakanaVC", "RVC", "人声分离", "音乐制作"],
+        biliStrictTags=strict,
+    )
+    commits = []
+
+    def publish():
+        return platforms.publish_page(
+            page,
+            "bili",
+            f,
+            f["cover"],
+            lambda _: None,
+            lambda: commits.append(1),
+            limit=5,
+        )
+
+    if strict:
+        with pytest.raises(Problem, match="音乐制作"):
+            publish()
+        assert not commits and not page.evaluate("window.submits")
+    else:
+        assert (
+            publish() == "B 站已接受 AI翻唱、SakanaVC、RVC、人声分离，已跳过 音乐制作"
+        )
+        assert commits == [1] and page.evaluate("window.submits") == 1
+    assert page.evaluate("attempts") == {
+        "SakanaVC": 1,
+        "RVC": 2,
+        "人声分离": 1,
+        "音乐制作": 2,
+    }
+    assert f["tags"][-1] == "音乐制作"
+    page.close()
+
+
+@pytest.mark.parametrize(
+    "tags, change, message",
+    [
+        (["音乐制作"], "", "未接受任何标签"),
+        (["AI翻唱", "残留"], "", "仍在输入框"),
+        (["AI翻唱"], "addTag('无关')", "多余"),
+        (["AI翻唱"], "addTag('AI翻唱')", "重复"),
+        (["AI翻唱", "人声分离"], "document.querySelector('.close').click()", "丢失"),
+        (["AI翻唱"], "document.querySelector('.tag-input-wrp').remove()", "区域已变化"),
+    ],
+)
+def test_bili_tag_guard(chrome, tags, change, message):
+    page = bili_editor(chrome)
+    page.locator("section").evaluate("e => e.hidden=false")
+    with pytest.raises(Problem, match=message):
+        check = platforms.bili_set_tags(page.main_frame, tags)
+        if change:
+            page.evaluate(change)
+        check(False)
+    assert not page.evaluate("window.submits")
+    page.close()
+
+
+def test_bili_partial_history_and_dedup(service, data, monkeypatch):
+    def fake(folder, key, form, cover, stage, commit, rehearsal):
+        if not rehearsal:
+            commit()
+        return "B 站已接受 测试，已跳过 音乐制作"
+
+    monkeypatch.setattr(platforms, "run", fake)
+    data["form"].update(
+        platforms=["bili"], tags=["测试", "音乐制作"], biliStrictTags=False
+    )
+    for dry in (True, False):
+        service.action(dict(data, rehearsal=dry))
+        service.tick()
+        wait(service)
+        row = tasks(service)[0]
+        assert row["status"] == ("checked" if dry else "submitted")
+        assert "已跳过 音乐制作" in row["note"]
+    with pytest.raises(Problem, match="重复发布"):
+        service.action(data)
+    assert len(tasks(service)) == 2
+
+
 def test_douyin_single_editor(chrome, data):
     page = offline(chrome, "dy")
     page.locator("input[placeholder=填写标题]").evaluate("e => e.remove()")

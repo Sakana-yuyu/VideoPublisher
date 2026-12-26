@@ -267,11 +267,11 @@ class Store:
                 (*key, row["since"]),
             )
             self.app.db.executemany(
-                "UPDATE comment_inbox SET kind='handled' WHERE platform=? AND video=? AND cid=? AND kind IN ('pending','history')",
+                "UPDATE comment_inbox SET kind='handled' WHERE platform=? AND video=? AND cid=? AND kind IN ('pending','history','review','manual','queued','blocked')",
                 [(*key, i.cid) for i in items if i.has_reply and i.uid != account],
             )
             self.app.db.executemany(
-                "UPDATE comment_inbox SET kind='handled' WHERE platform=? AND video=? AND cid=? AND kind IN ('pending','history')",
+                "UPDATE comment_inbox SET kind='handled' WHERE platform=? AND video=? AND cid=? AND kind IN ('pending','history','review','manual','queued','blocked')",
                 [(*key, i.parent) for i in items if i.parent and i.uid == account],
             )
 

@@ -225,7 +225,7 @@ class Service:
             ):
                 raise Problem("横版封面已发生变化，请重新建立任务")
             stage("检查账号与投稿入口")
-            platforms.run(
+            tag_note = platforms.run(
                 self.profiles,
                 key,
                 form,
@@ -235,10 +235,11 @@ class Service:
                 bool(row["rehearsal"]),
             )
             self.state(key, "已连接")
+            detail = f"。{tag_note}" if tag_note else ""
             if row["rehearsal"]:
-                self.change(ident, "checked", "表单和封面检查完成，未点击发布")
+                self.change(ident, "checked", "表单和封面检查完成，未点击发布" + detail)
             elif committed:
-                self.change(ident, "submitted", "收到投稿回执，审核结果以平台为准")
+                self.change(ident, "submitted", "收到投稿回执，审核结果以平台为准" + detail)
             else:
                 raise Problem("未进入提交阶段")
         except Exception as exc:
